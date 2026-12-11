@@ -17,7 +17,7 @@
             android:id="@+id/etSearchCity"
             android:layout_width="match_parent"
             android:layout_height="50dp"
-            android:background="@drawable/search_bg"
+            android:background="#283593"
             android:hint="Search City (e.g. Delhi, Mumbai)"
             android:textColorHint="#B0BEC5"
             android:textColor="#FFFFFF"
