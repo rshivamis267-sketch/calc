@@ -1,42 +1,49 @@
 package com.example.calc
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Button
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.database.*
 import org.webrtc.*
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var projectionManager: MediaProjectionManager
-    private lateinit var peerConnectionFactory: PeerConnectionFactory
+    private var peerConnectionFactory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
     private var videoCapturer: VideoCapturer? = null
-
-    private val database = FirebaseDatabase
-        .getInstance("https://calc-6ce03-default-rtdb.firebaseio.com")
-        .reference
-        .child("screen_room")
+    private var database: DatabaseReference? = null
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val serviceIntent = Intent(this, ScreenCaptureService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(serviceIntent)
-            } else {
-                startService(serviceIntent)
+            try {
+                val serviceIntent = Intent(this, ScreenCaptureService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(serviceIntent)
+                } else {
+                    startService(serviceIntent)
+                }
+                startWebRTCStream(result.data!!)
+            } catch (e: Exception) {
+                Toast.makeText(this, "Service Error: ${e.message}", Toast.LENGTH_LONG).show()
             }
-            startWebRTCStream(result.data!!)
         }
     }
 
@@ -44,17 +51,50 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        initWebRTC()
-
-        findViewById<Button>(R.id.btnStart).setOnClickListener {
-            database.removeValue().addOnSuccessListener {
-                screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+        try {
+            // Bina google-services.json ke Firebase initialize karein
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                val options = FirebaseOptions.Builder()
+                    .setApplicationId("1:1234567890:android:calcapp12345")
+                    .setApiKey("AIzaSyDummyKeyForRealtimeDatabaseOnly123")
+                    .setDatabaseUrl("https://calc-6ce03-default-rtdb.firebaseio.com")
+                    .build()
+                FirebaseApp.initializeApp(this, options)
             }
-        }
+            database = FirebaseDatabase
+                .getInstance("https://calc-6ce03-default-rtdb.firebaseio.com")
+                .reference
+                .child("screen_room")
 
-        findViewById<Button>(R.id.btnStop).setOnClickListener {
-            stopMirroring()
+            // Android 13+ notification permission mangna
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        101
+                    )
+                }
+            }
+
+            projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            initWebRTC()
+
+            findViewById<Button>(R.id.btnStart).setOnClickListener {
+                database?.removeValue()?.addOnSuccessListener {
+                    screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+                }?.addOnFailureListener { e ->
+                    Toast.makeText(this, "Firebase Error: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+
+            findViewById<Button>(R.id.btnStop).setOnClickListener {
+                stopMirroring()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Startup Error: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -70,13 +110,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startWebRTCStream(data: Intent) {
+        val factory = peerConnectionFactory ?: return
+        val db = database ?: return
+
         val iceServers = listOf(
             PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
         )
 
-        peerConnection = peerConnectionFactory.createPeerConnection(iceServers, object : PeerConnection.Observer {
+        peerConnection = factory.createPeerConnection(iceServers, object : PeerConnection.Observer {
             override fun onIceCandidate(candidate: IceCandidate) {
-                database.child("sender_candidates").push().setValue(
+                db.child("sender_candidates").push().setValue(
                     mapOf(
                         "sdpMid" to candidate.sdpMid,
                         "sdpMLineIndex" to candidate.sdpMLineIndex,
@@ -98,18 +141,18 @@ class MainActivity : AppCompatActivity() {
         videoCapturer = ScreenCapturerAndroid(data, object : MediaProjection.Callback() {})
         val eglBaseContext = EglBase.create().eglBaseContext
         val surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBaseContext)
-        val videoSource = peerConnectionFactory.createVideoSource(videoCapturer!!.isScreencast)
+        val videoSource = factory.createVideoSource(videoCapturer!!.isScreencast)
 
         videoCapturer?.initialize(surfaceTextureHelper, applicationContext, videoSource.capturerObserver)
         videoCapturer?.startCapture(480, 800, 15)
 
-        val videoTrack = peerConnectionFactory.createVideoTrack("100", videoSource)
+        val videoTrack = factory.createVideoTrack("100", videoSource)
         peerConnection?.addTrack(videoTrack)
 
         peerConnection?.createOffer(object : SdpObserver {
             override fun onCreateSuccess(desc: SessionDescription) {
                 peerConnection?.setLocalDescription(this, desc)
-                database.child("offer").setValue(
+                db.child("offer").setValue(
                     mapOf("type" to desc.type.canonicalForm(), "sdp" to desc.description)
                 )
             }
@@ -118,7 +161,7 @@ class MainActivity : AppCompatActivity() {
             override fun onSetFailure(p0: String?) {}
         }, MediaConstraints())
 
-        database.child("answer").addValueEventListener(object : ValueEventListener {
+        db.child("answer").addValueEventListener(object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val type = snapshot.child("type").getValue(String::class.java)
                 val sdp = snapshot.child("sdp").getValue(String::class.java)
@@ -135,7 +178,7 @@ class MainActivity : AppCompatActivity() {
             override fun onCancelled(error: DatabaseError) {}
         })
 
-        database.child("viewer_candidates").addChildEventListener(object : ChildEventListener {
+        db.child("viewer_candidates").addChildEventListener(object : ChildEventListener {
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
                 val sdpMid = snapshot.child("sdpMid").getValue(String::class.java)
                 val sdpMLineIndex = snapshot.child("sdpMLineIndex").getValue(Int::class.java)
@@ -160,7 +203,7 @@ class MainActivity : AppCompatActivity() {
             peerConnection?.close()
             peerConnection = null
             stopService(Intent(this, ScreenCaptureService::class.java))
-            database.removeValue()
+            database?.removeValue()
             Toast.makeText(this, "Mirroring Band Kar Di Gayi", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             e.printStackTrace()
