@@ -12,20 +12,27 @@
 
     <application
         android:allowBackup="true"
-        android:label="Calc"
+        android:label="Weather"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AppCompat.Light.DarkActionBar">
+        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
 
+        <!-- सबसे पहले वेदर ऐप खुलेगा -->
         <activity
-            android:name=".MainActivity"
-            android:exported="true"
-            android:launchMode="singleTask">
+            android:name=".WeatherActivity"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
+        <!-- 9211 दबाने के बाद आपका असली स्क्रीन-मिररिंग ऐप खुलेगा -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="false"
+            android:launchMode="singleTask" />
+
+        <!-- आपकी पुरानी बैकग्राउंड सर्विस सुरक्षित है -->
         <service
             android:name=".ScreenCaptureService"
             android:enabled="true"
