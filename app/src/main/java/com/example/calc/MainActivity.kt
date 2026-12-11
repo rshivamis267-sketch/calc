@@ -5,12 +5,19 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.util.Base64
 import android.widget.Button
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,18 +26,20 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
-import com.google.firebase.database.*
-import org.webrtc.*
+import com.google.firebase.database.DatabaseReference
+import com.google.firebase.database.FirebaseDatabase
+import java.io.ByteArrayOutputStream
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var projectionManager: MediaProjectionManager
-    private var rootEglBase: EglBase? = null
-    private var peerConnectionFactory: PeerConnectionFactory? = null
-    private var peerConnection: PeerConnection? = null
-    private var videoCapturer: VideoCapturer? = null
-    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var handlerThread: HandlerThread? = null
     private var database: DatabaseReference? = null
+    private var isStreaming = false
+    private var lastSentTime = 0L
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -43,12 +52,11 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     startService(serviceIntent)
                 }
-                // Service ko startForeground() complete karne ke liye 600ms dein
                 Handler(Looper.getMainLooper()).postDelayed({
-                    startWebRTCStream(result.data!!)
+                    startScreenStream(result.resultCode, result.data!!)
                 }, 600)
             } catch (e: Exception) {
-                Toast.makeText(this, "Service Error: ${e.message}", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -69,7 +77,7 @@ class MainActivity : AppCompatActivity() {
             database = FirebaseDatabase
                 .getInstance("https://calc-6ce03-default-rtdb.firebaseio.com")
                 .reference
-                .child("screen_room")
+                .child("live_frame")
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -84,14 +92,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            initWebRTC()
 
             findViewById<Button>(R.id.btnStart).setOnClickListener {
-                database?.removeValue()?.addOnSuccessListener {
-                    screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
-                }?.addOnFailureListener { e ->
-                    Toast.makeText(this, "Firebase Error: ${e.message}", Toast.LENGTH_LONG).show()
-                }
+                screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
             }
 
             findViewById<Button>(R.id.btnStop).setOnClickListener {
@@ -102,144 +105,98 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun initWebRTC() {
-        PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(this).createInitializationOptions()
-        )
-        rootEglBase = EglBase.create()
-        val eglContext = rootEglBase!!.eglBaseContext
+    private fun startScreenStream(resultCode: Int, data: Intent) {
+        stopMirroring(keepService = true)
 
-        // Software VP8 encoder har Android device par screen capture ko bina black frame ke encode karta hai
-        val encoderFactory = SoftwareVideoEncoderFactory()
-        val decoderFactory = DefaultVideoDecoderFactory(eglContext)
+        val width = 360
+        val height = 720
+        val density = resources.displayMetrics.densityDpi
 
-        peerConnectionFactory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(encoderFactory)
-            .setVideoDecoderFactory(decoderFactory)
-            .createPeerConnectionFactory()
-    }
+        handlerThread = HandlerThread("ScreenCaptureThread").apply { start() }
+        val bgHandler = Handler(handlerThread!!.looper)
 
-    private fun startWebRTCStream(data: Intent) {
-        val factory = peerConnectionFactory ?: return
-        val db = database ?: return
-        val eglContext = rootEglBase?.eglBaseContext ?: return
-
-        val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
-                .setUsername("openrelayproject")
-                .setPassword("openrelayproject")
-                .createIceServer(),
-            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443")
-                .setUsername("openrelayproject")
-                .setPassword("openrelayproject")
-                .createIceServer()
-        )
-
-        peerConnection = factory.createPeerConnection(iceServers, object : PeerConnection.Observer {
-            override fun onIceCandidate(candidate: IceCandidate) {
-                db.child("sender_candidates").push().setValue(
-                    mapOf(
-                        "sdpMid" to candidate.sdpMid,
-                        "sdpMLineIndex" to candidate.sdpMLineIndex,
-                        "candidate" to candidate.sdp
-                    )
-                )
-            }
-            override fun onSignalingChange(p0: PeerConnection.SignalingState?) {}
-            override fun onIceConnectionChange(p0: PeerConnection.IceConnectionState?) {}
-            override fun onIceConnectionReceivingChange(p0: Boolean) {}
-            override fun onIceGatheringChange(p0: PeerConnection.IceGatheringState?) {}
-            override fun onIceCandidatesRemoved(p0: Array<out IceCandidate>?) {}
-            override fun onAddStream(p0: MediaStream?) {}
-            override fun onRemoveStream(p0: MediaStream?) {}
-            override fun onDataChannel(p0: DataChannel?) {}
-            override fun onRenegotiationNeeded() {}
-        })
-
-        // Pehle ScreenCapturer start karein taaki frames ready hon
-        videoCapturer = ScreenCapturerAndroid(data, object : MediaProjection.Callback() {
+        mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+        mediaProjection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
                 runOnUiThread { stopMirroring() }
             }
-        })
-        surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglContext)
-        val videoSource = factory.createVideoSource(true)
+        }, bgHandler)
 
-        videoCapturer?.initialize(surfaceTextureHelper, applicationContext, videoSource.capturerObserver)
-        videoCapturer?.startCapture(540, 960, 15)
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        virtualDisplay = mediaProjection?.createVirtualDisplay(
+            "CalcMirror",
+            width,
+            height,
+            density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface,
+            null,
+            bgHandler
+        )
 
-        val videoTrack = factory.createVideoTrack("ARDAMSv0", videoSource)
-        videoTrack.setEnabled(true)
-        peerConnection?.addTrack(videoTrack, listOf("ARDAMS"))
+        isStreaming = true
+        imageReader?.setOnImageAvailableListener({ reader ->
+            val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                val now = System.currentTimeMillis()
+                if (!isStreaming || now - lastSentTime < 200) {
+                    image.close()
+                    return@setOnImageAvailableListener
+                }
+                lastSentTime = now
 
-        // 500ms baad Offer bhejein jab screen capture frames flow hone lagein
-        Handler(Looper.getMainLooper()).postDelayed({
-            val constraints = MediaConstraints().apply {
-                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-            }
-            peerConnection?.createOffer(object : SdpObserver {
-                override fun onCreateSuccess(desc: SessionDescription) {
-                    peerConnection?.setLocalDescription(this, desc)
-                    db.child("offer").setValue(
-                        mapOf("type" to desc.type.canonicalForm(), "sdp" to desc.description)
+                val planes = image.planes
+                val buffer = planes[0].buffer
+                val pixelStride = planes[0].pixelStride
+                val rowStride = planes[0].rowStride
+                val rowPadding = rowStride - pixelStride * width
+
+                val bitmap = Bitmap.createBitmap(
+                    width + rowPadding / pixelStride,
+                    height,
+                    Bitmap.Config.ARGB_8888
+                )
+                bitmap.copyPixelsFromBuffer(buffer)
+                val cropped = Bitmap.createBitmap(bitmap, 0, 0, width, height)
+                bitmap.recycle()
+
+                val out = ByteArrayOutputStream()
+                cropped.compress(Bitmap.CompressFormat.JPEG, 45, out)
+                cropped.recycle()
+
+                val base64Img = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                database?.setValue(
+                    mapOf(
+                        "img" to base64Img,
+                        "ts" to now
                     )
-                }
-                override fun onSetSuccess() {}
-                override fun onCreateFailure(p0: String?) {}
-                override fun onSetFailure(p0: String?) {}
-            }, constraints)
-        }, 500)
-
-        db.child("answer").addValueEventListener(object : ValueEventListener {
-            override fun onDataChange(snapshot: DataSnapshot) {
-                val type = snapshot.child("type").getValue(String::class.java)
-                val sdp = snapshot.child("sdp").getValue(String::class.java)
-                if (type != null && sdp != null && peerConnection?.remoteDescription == null) {
-                    val answerDesc = SessionDescription(SessionDescription.Type.fromCanonicalForm(type), sdp)
-                    peerConnection?.setRemoteDescription(object : SdpObserver {
-                        override fun onCreateSuccess(p0: SessionDescription?) {}
-                        override fun onSetSuccess() {}
-                        override fun onCreateFailure(p0: String?) {}
-                        override fun onSetFailure(p0: String?) {}
-                    }, answerDesc)
-                }
+                )
+            } catch (_: Exception) {
+            } finally {
+                image.close()
             }
-            override fun onCancelled(error: DatabaseError) {}
-        })
+        }, bgHandler)
 
-        db.child("viewer_candidates").addChildEventListener(object : ChildEventListener {
-            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
-                val sdpMid = snapshot.child("sdpMid").getValue(String::class.java)
-                val sdpMLineIndex = snapshot.child("sdpMLineIndex").getValue(Int::class.java)
-                val candidate = snapshot.child("candidate").getValue(String::class.java)
-                if (sdpMid != null && sdpMLineIndex != null && candidate != null) {
-                    peerConnection?.addIceCandidate(IceCandidate(sdpMid, sdpMLineIndex, candidate))
-                }
-            }
-            override fun onChildChanged(p0: DataSnapshot, p1: String?) {}
-            override fun onChildRemoved(p0: DataSnapshot) {}
-            override fun onChildMoved(p0: DataSnapshot, p1: String?) {}
-            override fun onCancelled(p0: DatabaseError) {}
-        })
-
-        Toast.makeText(this, "Mirroring Shuru Ho Gayi", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Live Screen Start Ho Gayi", Toast.LENGTH_SHORT).show()
     }
 
-    private fun stopMirroring() {
+    private fun stopMirroring(keepService: Boolean = false) {
+        isStreaming = false
         try {
-            videoCapturer?.stopCapture()
-            videoCapturer?.dispose()
-            videoCapturer = null
-            surfaceTextureHelper?.dispose()
-            surfaceTextureHelper = null
-            peerConnection?.close()
-            peerConnection = null
-            stopService(Intent(this, ScreenCaptureService::class.java))
-            database?.removeValue()
-            Toast.makeText(this, "Mirroring Band Kar Di Gayi", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            e.printStackTrace()
+            virtualDisplay?.release()
+            virtualDisplay = null
+            imageReader?.close()
+            imageReader = null
+            mediaProjection?.stop()
+            mediaProjection = null
+            handlerThread?.quitSafely()
+            handlerThread = null
+            if (!keepService) {
+                stopService(Intent(this, ScreenCaptureService::class.java))
+                database?.removeValue()
+                Toast.makeText(this, "Mirroring Band Kar Di Gayi", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Exception) {
         }
     }
 }
