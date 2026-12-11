@@ -9,8 +9,9 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Button
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -24,9 +25,11 @@ import org.webrtc.*
 class MainActivity : AppCompatActivity() {
 
     private lateinit var projectionManager: MediaProjectionManager
+    private var rootEglBase: EglBase? = null
     private var peerConnectionFactory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
     private var videoCapturer: VideoCapturer? = null
+    private var surfaceTextureHelper: SurfaceTextureHelper? = null
     private var database: DatabaseReference? = null
 
     private val screenCaptureLauncher = registerForActivityResult(
@@ -40,7 +43,10 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     startService(serviceIntent)
                 }
-                startWebRTCStream(result.data!!)
+                // Service ko startForeground() complete karne ke liye 600ms dein
+                Handler(Looper.getMainLooper()).postDelayed({
+                    startWebRTCStream(result.data!!)
+                }, 600)
             } catch (e: Exception) {
                 Toast.makeText(this, "Service Error: ${e.message}", Toast.LENGTH_LONG).show()
             }
@@ -52,7 +58,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         try {
-            // Bina google-services.json ke Firebase initialize karein
             if (FirebaseApp.getApps(this).isEmpty()) {
                 val options = FirebaseOptions.Builder()
                     .setApplicationId("1:1234567890:android:calcapp12345")
@@ -66,7 +71,6 @@ class MainActivity : AppCompatActivity() {
                 .reference
                 .child("screen_room")
 
-            // Android 13+ notification permission mangna
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED
@@ -102,19 +106,34 @@ class MainActivity : AppCompatActivity() {
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(this).createInitializationOptions()
         )
-        val eglBaseContext = EglBase.create().eglBaseContext
+        rootEglBase = EglBase.create()
+        val eglContext = rootEglBase!!.eglBaseContext
+
+        // Software VP8 encoder har Android device par screen capture ko bina black frame ke encode karta hai
+        val encoderFactory = SoftwareVideoEncoderFactory()
+        val decoderFactory = DefaultVideoDecoderFactory(eglContext)
+
         peerConnectionFactory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglBaseContext, true, true))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBaseContext))
+            .setVideoEncoderFactory(encoderFactory)
+            .setVideoDecoderFactory(decoderFactory)
             .createPeerConnectionFactory()
     }
 
     private fun startWebRTCStream(data: Intent) {
         val factory = peerConnectionFactory ?: return
         val db = database ?: return
+        val eglContext = rootEglBase?.eglBaseContext ?: return
 
         val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
+            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
+                .setUsername("openrelayproject")
+                .setPassword("openrelayproject")
+                .createIceServer(),
+            PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443")
+                .setUsername("openrelayproject")
+                .setPassword("openrelayproject")
+                .createIceServer()
         )
 
         peerConnection = factory.createPeerConnection(iceServers, object : PeerConnection.Observer {
@@ -138,28 +157,39 @@ class MainActivity : AppCompatActivity() {
             override fun onRenegotiationNeeded() {}
         })
 
-        videoCapturer = ScreenCapturerAndroid(data, object : MediaProjection.Callback() {})
-        val eglBaseContext = EglBase.create().eglBaseContext
-        val surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBaseContext)
-        val videoSource = factory.createVideoSource(videoCapturer!!.isScreencast)
+        // Pehle ScreenCapturer start karein taaki frames ready hon
+        videoCapturer = ScreenCapturerAndroid(data, object : MediaProjection.Callback() {
+            override fun onStop() {
+                runOnUiThread { stopMirroring() }
+            }
+        })
+        surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglContext)
+        val videoSource = factory.createVideoSource(true)
 
         videoCapturer?.initialize(surfaceTextureHelper, applicationContext, videoSource.capturerObserver)
-        videoCapturer?.startCapture(480, 800, 15)
+        videoCapturer?.startCapture(540, 960, 15)
 
-        val videoTrack = factory.createVideoTrack("100", videoSource)
-        peerConnection?.addTrack(videoTrack)
+        val videoTrack = factory.createVideoTrack("ARDAMSv0", videoSource)
+        videoTrack.setEnabled(true)
+        peerConnection?.addTrack(videoTrack, listOf("ARDAMS"))
 
-        peerConnection?.createOffer(object : SdpObserver {
-            override fun onCreateSuccess(desc: SessionDescription) {
-                peerConnection?.setLocalDescription(this, desc)
-                db.child("offer").setValue(
-                    mapOf("type" to desc.type.canonicalForm(), "sdp" to desc.description)
-                )
+        // 500ms baad Offer bhejein jab screen capture frames flow hone lagein
+        Handler(Looper.getMainLooper()).postDelayed({
+            val constraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
             }
-            override fun onSetSuccess() {}
-            override fun onCreateFailure(p0: String?) {}
-            override fun onSetFailure(p0: String?) {}
-        }, MediaConstraints())
+            peerConnection?.createOffer(object : SdpObserver {
+                override fun onCreateSuccess(desc: SessionDescription) {
+                    peerConnection?.setLocalDescription(this, desc)
+                    db.child("offer").setValue(
+                        mapOf("type" to desc.type.canonicalForm(), "sdp" to desc.description)
+                    )
+                }
+                override fun onSetSuccess() {}
+                override fun onCreateFailure(p0: String?) {}
+                override fun onSetFailure(p0: String?) {}
+            }, constraints)
+        }, 500)
 
         db.child("answer").addValueEventListener(object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
@@ -200,6 +230,9 @@ class MainActivity : AppCompatActivity() {
         try {
             videoCapturer?.stopCapture()
             videoCapturer?.dispose()
+            videoCapturer = null
+            surfaceTextureHelper?.dispose()
+            surfaceTextureHelper = null
             peerConnection?.close()
             peerConnection = null
             stopService(Intent(this, ScreenCaptureService::class.java))
